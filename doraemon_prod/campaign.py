@@ -592,15 +592,18 @@ class Campaign:
                 continue
             cap = max_queued if max_queued is not None else s["max_queued"]
             n = 0
+            planned = set()   # a reset/cancelled task is both new and recoverable: plan it once
             for recovery in ((False, True) if recover else (False,)):
                 limit = None
                 if cap is not None:
                     limit = max(0, int(cap) - self.n_active(stage) - n)
                     if limit == 0:
                         break
-                entries = self.plan(stage, recovery=recovery, limit=limit)
+                entries = [e for e in self.plan(stage, recovery=recovery)
+                           if e["task_id"] not in planned][:limit]
                 if entries:
                     items.append((stage, recovery, entries))
+                    planned.update(e["task_id"] for e in entries)
                     n += len(entries)
         from .storage import Budget
         return Budget(self).trim(items, out=out)
@@ -702,8 +705,10 @@ class Campaign:
             if not s["enabled"] or s["external"]:
                 continue
             active += self.n_active(stage)
-            ready += len(self.candidates(stage))
-            retry += len(self.candidates(stage, recovery=True))
+            new = {e["task_id"] for e in self.candidates(stage)}
+            ready += len(new)
+            retry += sum(e["task_id"] not in new
+                         for e in self.candidates(stage, recovery=True))
         return {"active": active, "ready": ready, "retryable": retry}
 
     def _web_settings(self):
@@ -1038,26 +1043,81 @@ class Campaign:
                 out.append(st)
         return [st for st in self.cfg["stages"] if st in out]
 
-    def reset_stage_plan(self, stage):
-        """What `reset-stage` would do: {stages, tasks: {stage: n}, paths: [(path, bytes)],
-        active: [attempt rows], inherited_by: [(campaign, stage)]}."""
+    def reset_stage_plan(self, stage, task_ids=None):
+        """What `reset-stage` would do: {stages, tasks: {stage: n}, select: {stage: task ids
+        or None (all)}, paths: [(path, bytes)], active: [attempt rows], inherited_by:
+        [(campaign, stage)]}. With task_ids: those tasks of the stage, and the tasks of the
+        stages below it whose job range overlaps theirs."""
         stages = self.descendants(stage)
         ext = [st for st in stages if self.cfg["stages"][st]["external"]]
         if ext:
             raise CampaignError("stage(s) %s come from campaign %s (read-only here)"
                                 % (", ".join(ext), self.cfg["stages"][ext[0]]["external"]))
         self.sync()
-        tasks, paths = {}, []
+        select = {st: None for st in stages}
+        if task_ids is not None:
+            rows = D.tasks(self.con, stage, task_ids=task_ids)
+            unknown = sorted(set(task_ids) - {r["task_id"] for r in rows})
+            if unknown:
+                raise CampaignError("stage %s has no task %s" % (stage, _span(unknown)))
+            ranges = [(r["first_job"], r["last_job"]) for r in rows]
+            select[stage] = sorted(r["task_id"] for r in rows)
+            for st in stages[1:]:
+                select[st] = sorted(r["task_id"] for r in D.tasks(self.con, st)
+                                    if any(r["first_job"] <= b and r["last_job"] >= a
+                                           for a, b in ranges))
+        tasks, paths, active = {}, [], []
         for st in stages:
-            tasks[st] = self.con.execute(
-                "SELECT COUNT(*) FROM tasks WHERE stage = ? AND (status != 'new' OR n_attempts > 0)"
-                " AND status != 'abandoned'", (st,)).fetchone()[0]
-            for p in (os.path.join(self.dir, "data", st), self.merged_summary_path(st)):
-                if os.path.exists(p):
-                    paths.append((p, _tree_size(p)))
-        active = [r for st in stages for r in self._selected_active(st, None, queued_only=False)]
-        return {"stages": stages, "tasks": tasks, "paths": paths, "active": active,
-                "inherited_by": self.inherited_by(stages)}
+            ids = select[st]
+            rows = [r for r in D.tasks(self.con, st, task_ids=ids)
+                    if (r["status"] != D.NEW or r["n_attempts"] > 0) and r["status"] != D.ABANDONED]
+            tasks[st] = len(rows)
+            if ids is None:
+                for p in (os.path.join(self.dir, "data", st), self.merged_summary_path(st)):
+                    if os.path.exists(p):
+                        paths.append((p, _tree_size(p)))
+            else:     # the tasks' registered files, and a command stage's task dirs
+                for r in D.tasks(self.con, st, task_ids=ids):
+                    if self.cfg["stages"][st]["handler"] == "command":
+                        p = os.path.join(self.dir, L.data_rel_dir(st, r["first_job"]),
+                                         L.task_name(st, r["first_job"], r["last_job"]))
+                        if os.path.exists(p):
+                            paths.append((p, _tree_size(p)))
+                    for f in D.task_files(self.con, st, r["task_id"]):
+                        p = os.path.join(self.dir, f["path"])
+                        if os.path.exists(p) and not any(p.startswith(q + os.sep) for q, _ in paths):
+                            paths.append((p, _tree_size(p)))
+            active += self._selected_active(st, ids, queued_only=False)
+        return {"stages": stages, "tasks": tasks, "select": select, "paths": paths,
+                "active": active, "inherited_by": self.inherited_by(stages)}
+
+    def missing_events(self, stage):
+        """Done tasks of a downstream stage that dropped events: [(task row, n_inputs,
+        n_kept)], n_kept the events of its output role holding the fewest. The inputs
+        are the parent's events of the task's jobs (its input_roles), as in _task_entry.
+        Two aggregate queries, whatever the number of tasks."""
+        s = self.cfg["stages"][stage]
+        if not s["parent"]:
+            return []
+        q = ("SELECT e.job_id, COUNT(DISTINCT e.event_id) FROM events e JOIN files f"
+             " ON f.id = e.file_id WHERE f.stage = ?")
+        args = [s["parent"]]
+        if s["input_roles"]:
+            q += " AND f.role IN (%s)" % ",".join("?" * len(s["input_roles"]))
+            args += list(s["input_roles"])
+        per_job = dict(self.con.execute(q + " GROUP BY e.job_id", args).fetchall())
+        kept = {}
+        for tid, n in self.con.execute(
+                "SELECT f.task_id, COUNT(*) FROM events e JOIN files f ON f.id = e.file_id"
+                " WHERE f.stage = ? GROUP BY f.task_id, f.role", (stage,)):
+            kept[tid] = min(n, kept.get(tid, n))
+        out = []
+        for t in D.tasks(self.con, stage, [D.DONE]):
+            n_in = sum(per_job.get(j, 0) for j in range(t["first_job"], t["last_job"] + 1))
+            n_kept = kept.get(t["task_id"], 0)
+            if n_kept < n_in:
+                out.append((t, n_in, n_kept))
+        return out
 
     def inherited_by(self, stages=None):
         """[(campaign, stage)]: other campaigns at this site that inherit this
@@ -1075,36 +1135,50 @@ class Campaign:
                     out.append((other.get("campaign"), st))
         return out
 
-    def reset_stage(self, stage, allow_inherited=False, wait_s=600, out=print):
+    def reset_stage(self, stage, allow_inherited=False, wait_s=600, out=print, task_ids=None):
         """Clear a stage and every stage below it so they run again from scratch:
         cancel their jobs (and wait until slurm has stopped them), put their tasks back
         to 'new' with a fresh max_attempts count (abandoned tasks stay abandoned),
         unregister their files, then delete data/<stage>/ and the merged summary file.
-        Attempt history, logs and per-attempt summaries are kept."""
-        plan = self.reset_stage_plan(stage)
+        Attempt history, logs and per-attempt summaries are kept.
+        task_ids: only those tasks and, below, the tasks of the same jobs (see
+        reset_stage_plan); their files are deleted, the merged summary is kept."""
+        plan = self.reset_stage_plan(stage, task_ids)
         if plan["inherited_by"] and not allow_inherited:
             raise CampaignError("campaign(s) %s use these stages' outputs (inherited); resetting would "
                                 "remove their inputs. Add --allow-inherited to do it anyway" % ", ".join(
                                     sorted(set("%s (%s)" % x for x in plan["inherited_by"]))))
-        stages = plan["stages"]
+        stages, select = plan["stages"], plan["select"]
         if plan["active"]:
             out("cancelling %d queued/running element(s) ..." % len(plan["active"]))
             for st in stages:
-                self.cancel(st, out=out)
-        self._wait_stopped(self._stopping(stages), wait_s, out)
+                if select[st] is None or select[st]:
+                    self.cancel(st, task_ids=select[st], out=out)
+        self._wait_stopped([r for r in self._stopping(stages) if select[r["stage"]] is None
+                            or r["task_id"] in select[r["stage"]]], wait_s, out)
         with self.con:
+            note = "reset (dprod reset-stage %s%s)" % (
+                stage, "" if task_ids is None else " --tasks " + _span(select[stage]))
             for st in stages:
-                ids = [r[0] for r in self.con.execute("SELECT id FROM files WHERE stage = ?", (st,))]
-                for i in range(0, len(ids), 500):
-                    chunk = ids[i:i + 500]
-                    marks = ",".join("?" * len(chunk))
-                    self.con.execute("DELETE FROM events WHERE file_id IN (%s)" % marks, chunk)
-                    self.con.execute("DELETE FROM files WHERE id IN (%s)" % marks, chunk)
-                self.con.execute("UPDATE attempts SET uncounted = 1 WHERE stage = ?", (st,))
-                self.con.execute(
-                    "UPDATE tasks SET status = 'new', n_events = NULL, note = ?, updated = ?"
-                    " WHERE stage = ? AND status != 'abandoned'",
-                    ("reset (dprod reset-stage %s)" % stage, D.now(), st))
+                tids = select[st]
+                # all of the stage, or its selected tasks (in chunks: SQL variable limit)
+                for k in ([None] if tids is None else range(0, len(tids), 500)):
+                    q, args = "", [st]
+                    if k is not None:
+                        chunk = tids[k:k + 500]
+                        q = " AND task_id IN (%s)" % ",".join("?" * len(chunk))
+                        args += chunk
+                    ids = [r[0] for r in self.con.execute("SELECT id FROM files WHERE stage = ?" + q,
+                                                          args)]
+                    for i in range(0, len(ids), 500):
+                        chunk = ids[i:i + 500]
+                        marks = ",".join("?" * len(chunk))
+                        self.con.execute("DELETE FROM events WHERE file_id IN (%s)" % marks, chunk)
+                        self.con.execute("DELETE FROM files WHERE id IN (%s)" % marks, chunk)
+                    self.con.execute("UPDATE attempts SET uncounted = 1 WHERE stage = ?" + q, args)
+                    self.con.execute(
+                        "UPDATE tasks SET status = 'new', n_events = NULL, note = ?, updated = ?"
+                        " WHERE stage = ? AND status != 'abandoned'" + q, [note, D.now()] + args)
         removed = []
         for p, size in plan["paths"]:
             rp = os.path.realpath(p)
