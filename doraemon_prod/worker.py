@@ -10,7 +10,7 @@ on failure) that the controller ingests with `dprod sync`.
 Sequence
   1. create a private work dir on local disk (site work_root, e.g. $LSCRATCH)
   2. run the stage (edep-sim, or a configured command)
-  3. validate outputs and read every (job id, event id) they contain
+  3. validate outputs and read every (job id, job event) they contain
   4. copy outputs to shared storage (temp name + atomic rename)
   5. tar the work-dir logs to storage, write the summary, clean up
 """
@@ -32,7 +32,7 @@ import time
 import traceback
 
 from . import layout
-from .idreaders import IdReadError, describe_issues, read_ids, read_issues
+from .idreaders import IdReadError, collect, describe_issues, read_issues, read_pairs
 
 EDEPSIM_LOG_ERRORS = (
     "COMMAND NOT FOUND",
@@ -158,30 +158,27 @@ def run_edepsim(m, task, work, env):
     for pat in EDEPSIM_LOG_ERRORS:
         if pat in text:
             raise TaskFailure("edep-sim log contains %r\n%s" % (pat, tail(logfile)))
-    # /edep/db/set/stepTruth true: a step and an mctruth file instead of one file
+    # the macro sets /edep/db/set/stepTruth true: a step and an mctruth file
     base = out[:-3]
-    split = {r: "%s_%s.h5" % (base, r) for r in ("step", "mctruth")}
-    if all(os.path.exists(p) for p in split.values()):
-        files = split
-    elif os.path.exists(out):
-        files = {m["stage"]: out}
-    else:
-        raise TaskFailure("edep-sim produced no output file")
-    all_ids = {r: read_ids("edepsim", p, os.path.basename(p)) for r, p in files.items()}
-    ids = next(iter(all_ids.values()))
-    if any(x != ids for x in all_ids.values()):
+    files = {r: "%s_%s.h5" % (base, r) for r in ("step", "mctruth")}
+    missing = [os.path.basename(p) for p in files.values() if not os.path.exists(p)]
+    if missing:
+        raise TaskFailure("edep-sim did not write %s (does the macro set"
+                          " /edep/db/set/stepTruth true?)" % ", ".join(missing))
+    pairs = {r: read_pairs("edepsim", p, os.path.basename(p)) for r, p in files.items()}
+    ids = collect(pairs["step"])
+    if pairs["mctruth"] != pairs["step"]:
         raise TaskFailure("step and mctruth hold different events")
-    out = files.get("mctruth", out)
+    out = files["mctruth"]
     if list(ids) != [job]:
         raise TaskFailure("output run_id(s) %s != job id %d" % (sorted(ids), job))
     if ids[job] != list(range(n_ev)):
         raise TaskFailure("expected events 0..%d, found %d events" % (n_ev - 1, len(ids[job])))
-    # the events' identity, in file order: downstream stages copy it from here
-    import h5py
-    with h5py.File(out, "r") as f:
-        t = f["event/geant4"][:]
+    # the events' identity (downstream stages copy it from here), also on each entry
+    from .identity import write_entry_ids
     for role, p in files.items():
-        _write_identity(p, m, task, role, list(zip(t["run_id"], t["event_id"])), order="file")
+        _write_identity(p, m, task, role, pairs[role])
+        write_entry_ids(p, m, pairs[role])
 
     from .provenance import write as write_provenance
     fmt = template_vars(m, task, work, work)
@@ -211,20 +208,11 @@ def run_edepsim(m, task, work, env):
     return res, []
 
 
-def _table_pairs(path, options=None):
-    """(job, event) rows of an event table (idreaders.read_event_table), in file order."""
-    import h5py
-    o = options or {}
-    with h5py.File(path, "r") as f:
-        t = f[o.get("dataset", "event/geant4")][()]
-    return list(zip(t[o.get("job_field", "run_id")].tolist(), t[o.get("event_field", "event_id")].tolist()))
-
-
-def _write_identity(path, m, task, role, pairs, order="sorted"):
-    """/dprod: campaign, stage, task and the events' ids (see identity.py)."""
+def _write_identity(path, m, task, role, pairs):
+    """/dprod: campaign, stage, task and the events' ids, in file order (see identity.py)."""
     from .identity import write
     try:
-        write(path, m, task, role, pairs, order=order)
+        write(path, m, task, role, pairs)
     except Exception as e:
         raise TaskFailure("could not write /dprod into %s: %s: %s" % (
             os.path.basename(path), type(e).__name__, e))
@@ -360,9 +348,12 @@ def run_command(m, task, work, env):
     for p in paths:
         rel = os.path.relpath(p, outdir)
         try:
-            ids = read_ids(sc["id_reader"], p, rel, sc.get("id_reader_options"))
+            pairs = read_pairs(sc["id_reader"], p, rel, sc.get("id_reader_options"))
+            ids = collect(pairs)
         except IdReadError as e:
             raise TaskFailure("id extraction failed: %s" % e)
+        if pairs != sorted(pairs):
+            raise TaskFailure("%s: events not in (job, event) order" % rel)
         bad = [j for j in ids if not task["first_job"] <= j <= task["last_job"]]
         if bad:
             raise TaskFailure("%s contains job ids %s outside task range %d-%d" % (
@@ -376,13 +367,7 @@ def run_command(m, task, work, env):
                 n.add((j, e))
         o = {"local": p, "rel": "%s/%s" % (dest, rel), "role": role, "events": ids}
         if p.endswith(".h5"):
-            if sc["id_reader"] in ("edepsim", "event_table"):
-                # an event table (e.g. stage-1 files re-labelled by stages.link_edepsim):
-                # in file order, as stage 1 writes it, for downstream stages to copy
-                _write_identity(p, m, task, role, _table_pairs(p, sc.get("id_reader_options")),
-                                order="file")
-            else:
-                _write_identity(p, m, task, role, [(j, e) for j, evs in ids.items() for e in evs])
+            _write_identity(p, m, task, role, pairs)
         # what the stage noticed but did not stop for (pysupera's issues/ group)
         try:
             o["issues"] = read_issues(p) if p.endswith(".h5") else None
@@ -665,7 +650,7 @@ def run_task(m, index, work_root):
         roles = {}
         for f in summary["files"]:
             roles[f["role"]] = roles.get(f["role"], 0) + sum(len(e) for e in f["events"].values())
-        # events per task = events in the most complete role (sensor/step/hits all count once)
+        # events per task = events in the most complete role (sensor/hits/step_deposit all count once)
         summary["n_events"] = max(roles.values()) if roles else 0
         summary["status"] = "ok"
         log("success: %d file(s), %d event(s)" % (len(summary["files"]), summary["n_events"]))

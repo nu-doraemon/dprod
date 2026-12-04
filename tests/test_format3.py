@@ -49,12 +49,16 @@ for role in ("sensor", "hits", "step_deposit"):
                 job_event=i % 2, event_id=8 + i))
 files = [edepsim(j, r) for j in (4, 5) for r in ("mctruth", "step")]
 
-# a pysupera that records its command and writes an empty output of 4 events
+# a pysupera that records its command and writes an output with the inputs' events
+# and ids (as pysupera 4.1 copies them; these inputs have no /dprod, so from the table)
 fake = os.path.join(ROOT, "fake.py")
-open(fake, "w").write("""import sys, h5py, numpy as np
+open(fake, "w").write("""import ast, sys, h5py, numpy as np
 d = dict(x.split("=", 1) for x in sys.argv[1:])
 open(d["io.output_path"] + ".cmd", "w").write("\\n".join(sys.argv[1:]))
-h5py.File(d["io.output_path"], "w")["n_events"] = np.int64(4)
+t = np.concatenate([h5py.File(p, "r")["event/geant4"][:] for p in ast.literal_eval(d["io.input_path"])])
+with h5py.File(d["io.output_path"], "w") as f:
+    f["n_events"] = np.int64(len(t))
+    f["events/job_id"], f["events/job_event"] = t["run_id"], t["event_id"]
 """)
 
 
@@ -95,7 +99,8 @@ with h5py.File(p, "a") as f:
 m = {"identity": {"events_per_job": 200, "origin_campaign": "c"}, "campaign": "c",
      "stage": "edepsim", "stage_config": {}}
 task = {"task_id": 7, "attempt": 1, "first_job": 7, "last_job": 7}
-assert identity.write(p, m, task, "step", [(7, 0), (7, 1), (7, 2)], order="file")
+assert identity.write(p, m, task, "step", [(7, 0), (7, 1), (7, 2)])
+identity.write_entry_ids(p, m, [(7, 0), (7, 1), (7, 2)])
 with h5py.File(p, "r") as f:
     assert [int(f["entry_%06d" % i].attrs["event_id"]) for i in range(3)] == [1400, 1401, 1402]
     assert int(f["entry_000002"].attrs["job_event"]) == 2
